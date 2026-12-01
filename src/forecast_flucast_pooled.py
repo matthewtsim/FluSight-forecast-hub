@@ -5,13 +5,16 @@ from collections import defaultdict
 import csv
 from dataclasses import dataclass
 from datetime import date, timedelta
+from itertools import product
 from math import cos, expm1, log, log1p, pi, sin, sqrt
+from pathlib import Path
 from statistics import mean, median
 import subprocess
 import sys
 
 import numpy as np
 
+from flucast_clinical_labs import lab_reading
 from forecast_flucast import (
     ADMISSIONS_PATH, CALIBRATION_ED_DATE, CALIBRATION_ED_REVISION, CALIBRATION_END,
     CALIBRATION_START, ED_PATH, LEADS, MAX_POPULATION_FRACTION, MIN_ERRORS, ROOT, TARGET,
@@ -33,6 +36,14 @@ class ModelOptions:
     month_indicators: bool = False
     holiday_indicators: bool = False
     interval_calibration: str = "empirical"
+    pre_christmas_week: bool = False
+    two_weeks_before_christmas: bool = False
+    surge_flags: bool = False
+    volatility_dispersion: bool = False
+    clinical_lab_releases: Path = None
+    admissions_norm: str = "none"
+    ed_level: bool = False
+    ed_interaction: str = "none"
     negative_binomial: bool = False
     correct_reporting_delay: bool = False
 
@@ -55,21 +66,104 @@ def calendar_features(target, options):
         thanksgiving = nov_first + timedelta(days=(3 - nov_first.weekday()) % 7 + 21)
         christmas = date(week_start.year, 12, 25)
         new_year = date(target.year, 1, 1)
-        features += (
-            float(week_start <= thanksgiving <= target),
-            float(week_start <= christmas <= target or week_start <= new_year <= target),
+        if not options.negative_binomial:
+            features += (float(week_start <= thanksgiving <= target),)
+        features += (float(week_start <= christmas <= target or week_start <= new_year <= target),)
+    if options.pre_christmas_week:
+        # Christmas falls in the following Sunday–Saturday week.
+        christmas = date(target.year, 12, 25)
+        features += (float(target < christmas <= target + WEEK),)
+    if options.two_weeks_before_christmas:
+        christmas = date(target.year, 12, 25)
+        features += (float(target + WEEK < christmas <= target + 2 * WEEK),)
+    return features
+
+
+def four_week_cv(counts, end):
+    values = [counts.get(end - i * WEEK) for i in range(4)]
+    if None in values or sum(values) == 0:
+        return None
+    average = sum(values) / 4
+    return sqrt(sum((value - average) ** 2 for value in values) / 4) / average
+
+
+def four_week_growth_variability(counts, end, mode):
+    values = [counts.get(end - i * WEEK) for i in range(5)]
+    if None in values:
+        return None
+    levels = [log1p(value) for value in values]
+    growth = [current - previous for current, previous in zip(levels, levels[1:])]
+    average = (levels[0] - levels[-1]) / 4
+    sd = sqrt(sum((value - average) ** 2 for value in growth) / 4)
+    if mode == "growth-sd":
+        return sd
+    return sd / abs(average) if average else None
+
+
+def historical_rank(value, historical):
+    sample = [x for x in historical if x is not None]
+    if value is None or len(sample) < 7:
+        return (0.0, 0.0)
+    # Center the percentile at zero, giving ties their midrank.
+    rank = sum((x < value) + 0.5 * (x == value) for x in sample) / len(sample)
+    return (2 * rank - 1, 1.0)
+
+
+def admissions_norms(counts, origin, mode):
+    comparison_weeks = [origin - (52 * year + shift) * WEEK
+                        for year in (1, 2, 3) for shift in range(-3, 4)]
+    features = ()
+    if mode in ("level", "both"):
+        features += historical_rank(counts[origin], (counts.get(t) for t in comparison_weeks))
+    if mode in ("cv", "both"):
+        features += historical_rank(four_week_cv(counts, origin),
+                                    (four_week_cv(counts, t) for t in comparison_weeks))
+    if mode in ("growth-cv", "growth-sd"):
+        features += historical_rank(
+            four_week_growth_variability(counts, origin, mode),
+            (four_week_growth_variability(counts, t, mode) for t in comparison_weeks),
         )
     return features
 
 
-def predictors(series, origin, populations, options, ed):
+def four_week_growth(counts, end):
+    start = end - 4 * WEEK
+    if start in counts and end in counts:
+        return log1p(counts[end]) - log1p(counts[start])
+    return None
+
+
+def historical_surge_blocks(series, origin, populations):
+    blocks = []
+    for year in (1, 2, 3):
+        weeks = [origin - (52 * year + shift) * WEEK for shift in range(-3, 4)]
+        block = [growth for loc in populations if loc != "US" for week in weeks
+                 if (growth := four_week_growth(series.get(loc, {}), week)) is not None]
+        if block:
+            blocks.append(block)
+    return blocks
+
+
+def surge_flag(growth, blocks):
+    if growth is None or growth <= 0 or len(blocks) < 2:
+        return False
+    ranks = [mean((value < growth) + 0.5 * (value == growth) for value in block)
+             for block in blocks]
+    if mean(ranks) < 0.9:
+        return False
+    return mean(mean(draw) >= 0.9 for draw in product(ranks, repeat=len(ranks))) >= 0.8
+
+
+def predictors(series, origin, populations, options, ed, issue=None):
     local = {}
     growth_by_location = {}
+    needs_two_weeks = not options.negative_binomial or options.acceleration or options.peer_trend
     for location, population in populations.items():
         counts = series.get(location, {})
-        if not all(origin - lag * WEEK in counts for lag in (0, 1, 2)):
+        if not all(origin - lag * WEEK in counts for lag in range(3 if needs_two_weeks else 2)):
             continue
-        latest, previous, earlier = (counts[origin - lag * WEEK] for lag in (0, 1, 2))
+        latest, previous = counts[origin], counts[origin - WEEK]
+        earlier = counts.get(origin - 2 * WEEK, previous)
         level = log1p(latest)
         rate = 100_000 / population
         local[location] = (
@@ -81,10 +175,13 @@ def predictors(series, origin, populations, options, ed):
         if options.peer_trend and location != "US":
             growth_by_location[location] = (log1p(latest * rate) - log1p(earlier * rate)) / 2
 
+    surge_blocks = historical_surge_blocks(series, origin, populations) if options.surge_flags else ()
     angle = 2 * pi * origin.toordinal() / 365.2425
     for location, (level, rate, growth_one, growth_two) in local.items():
         trend = 2 * (growth_one - growth_two) if options.acceleration else growth_two
-        features = (rate, growth_one, trend)
+        features = (rate, growth_one)
+        if not options.negative_binomial or options.acceleration:
+            features += (trend,)
         if not options.month_indicators:
             features += (sin(angle), cos(angle))
         if ed is not None:
@@ -92,12 +189,32 @@ def predictors(series, origin, populations, options, ed):
             latest = shares.get(origin, 0)
             previous = shares.get(origin - WEEK, 0)
             available = latest > 0 and previous > 0
-            features += (log(latest / previous) if available else 0.0, float(available))
+            ed_growth = log(latest / previous) if available else 0.0
+            features += (ed_growth, float(available))
+            if options.ed_level or options.ed_interaction == "level":
+                ed_level = log1p(100 * latest)
+                features += (ed_level, float(origin in shares))
+            if options.ed_interaction == "growth":
+                features += (ed_growth * growth_one,)
+            elif options.ed_interaction == "level":
+                features += (ed_level * growth_one,)
         if options.peer_trend:
             peers = [growth for peer, growth in growth_by_location.items() if peer != location]
             if not peers:
                 raise ValueError(f"No peer admissions data for {location} on {origin}.")
             features += (median(peers),)
+        if options.clinical_lab_releases:
+            positivity, change, region = lab_reading(
+                location, issue, options.clinical_lab_releases, ROOT / "auxiliary-data/locations.csv")
+            features += (positivity, change, float(region is not None))
+        if options.admissions_norm != "none":
+            features += admissions_norms(series[location], origin, options.admissions_norm)
+        if options.surge_flags:
+            surge = surge_flag(four_week_growth(series[location], origin), surge_blocks)
+            features += (float(surge and growth_one > 0), float(surge and growth_one < 0))
+        if options.volatility_dispersion:
+            volatility = four_week_growth_variability(series[location], origin, "growth-sd")
+            features += (0.0 if volatility is None else volatility,)
         yield location, level, features
 
 
@@ -120,7 +237,7 @@ def corrected_recent_counts(series, origin, archives, populations):
                 if loc != "US":
                     pooled[lag].append(change)
 
-    corrected = defaultdict(dict)
+    corrected = {loc: dict(series.get(loc, {})) for loc in populations}
     for lag in range(3):
         week = origin - lag * WEEK
         typical = median(pooled[lag]) if pooled[lag] else 0.0
@@ -160,7 +277,7 @@ def archived_inputs(populations, latest_origin, options):
         if options.use_ed and issue >= CALIBRATION_ED_DATE:
             ed = read_series(snapshot_as_of(ED_PATH, issue), value_type=float)
         counts = corrected_recent_counts(series, origin, archives, populations) if options.correct_reporting_delay else series
-        inputs = list(predictors(counts, origin, populations, options, ed))
+        inputs = list(predictors(counts, origin, populations, options, ed, issue))
         archives.append((origin, series, inputs))
     return archives
 
@@ -190,6 +307,13 @@ class PooledModel:
         self.center = features.mean(axis=0)
         self.scale = features.std(axis=0)
         self.scale[self.scale == 0] = 1
+        self.volatility_index = None
+        volatility = None
+        if options.volatility_dispersion:
+            calendar_width = len(calendar_features(origin, options))
+            self.volatility_index = len(self.center) - calendar_width - 1
+            index = self.volatility_index
+            volatility = (features[:, index] - self.center[index]) / self.scale[index]
         design = self.design(training)
         penalty = RIDGE_PENALTY * np.eye(design.shape[1])
         # Leave the shared horizon intercepts unpenalized.
@@ -198,10 +322,12 @@ class PooledModel:
             penalty[column, column] = 0
         if options.negative_binomial:
             from flucast_negative_binomial import fit_counts
-            self.coefficients, self.sizes = fit_counts(
+            fitted = fit_counts(
                 design, response, offsets, [lead - LEADS[0] for lead, _, _ in training],
-                penalty.diagonal(),
+                penalty.diagonal(), volatility,
             )
+            self.coefficients, self.sizes = fitted[:2]
+            self.volatility_slopes = fitted[2] if options.volatility_dispersion else None
         else:
             changes = [log1p(count) - level for count, level in zip(response, offsets)]
             self.coefficients = np.linalg.solve(design.T @ design + penalty, design.T @ changes)
@@ -212,6 +338,9 @@ class PooledModel:
         location_start = len(LEADS) * width
         design = np.zeros((record_count, location_start + len(self.locations)))
         common = (np.array([row[2] for row in rows]) - self.center) / self.scale
+        # Volatility enters the dispersion fit separately from the count mean.
+        if self.volatility_index is not None:
+            common[:, self.volatility_index] = 0
         for index, (lead, location, _) in enumerate(rows):
             start = (lead - LEADS[0]) * width
             design[index, start] = 1
@@ -235,9 +364,18 @@ class PooledModel:
     def count_quantiles(self, inputs, origin, quantiles, populations):
         from scipy.stats import nbinom
 
+        volatility = {}
+        if self.volatility_slopes is not None:
+            index = self.volatility_index
+            volatility = {loc: (features[index] - self.center[index]) / self.scale[index]
+                          for loc, _, features in inputs}
         predicted = {}
         for (loc, lead), log_mean in self.linear_predictions(inputs, origin).items():
-            size = self.sizes[lead - LEADS[0]]
+            horizon = lead - LEADS[0]
+            size = self.sizes[horizon]
+            if self.volatility_slopes is not None:
+                log_size = log(size) + self.volatility_slopes[horizon] * volatility[loc]
+                size = np.exp(np.clip(log_size, -7, 9))
             probability = size / (size + np.exp(log_mean))
             values = nbinom.ppf(quantiles, size, probability)
             limit = int(populations[loc] * MAX_POPULATION_FRACTION)
@@ -365,7 +503,7 @@ def forecast(issue, requested_locations, options):
     calibration = fit_interval_calibration(archives, populations, options)
     ed = read_series(snapshot_as_of(ED_PATH, issue), value_type=float) if options.use_ed else None
     counts = corrected_recent_counts(series, origin, archives, populations) if options.correct_reporting_delay else series
-    inputs = list(predictors(counts, origin, populations, options, ed))
+    inputs = list(predictors(counts, origin, populations, options, ed, issue))
     if missing := sorted(set(locations) - {location for location, _, _ in inputs}):
         raise ValueError(f"Incomplete admissions data for {origin}: {', '.join(missing)}.")
     model = PooledModel(populations, archives, series, origin, options)
@@ -419,12 +557,28 @@ def main():
                           help="Include recent admissions rate growth in other jurisdictions.")
         mode.add_argument("--without-ed", action="store_true",
                           help="Run the admissions-only comparison.")
+        mode.add_argument("--admissions-norm", choices=("none", "level", "cv", "both", "growth-cv", "growth-sd"), default="none",
+                          help="Rank admissions level, count CV, or variability in weekly growth against prior seasons.")
+        mode.add_argument("--two-weeks-before-christmas", action="store_true",
+                          help="Flag the target week two weeks before Christmas week.")
+        mode.add_argument("--surge-flags", action="store_true",
+                          help="Split unusually high four-week growth by the latest weekly direction.")
+        mode.add_argument("--volatility-dispersion", action="store_true",
+                          help="Fit count dispersion by horizon and recent admissions growth volatility.")
+        mode.add_argument("--pre-christmas-week", action="store_true",
+                          help="Flag the target week immediately before the Christmas week.")
+        mode.add_argument("--clinical-lab-releases", type=Path,
+                          help="CSV of dated FluView clinical positivity releases.")
+        mode.add_argument("--ed-level", action="store_true",
+                          help="Include the latest ED flu share and its availability.")
+        mode.add_argument("--ed-interaction", choices=("none", "growth", "level"), default="none",
+                          help="Interact one-week admissions growth with ED growth or ED level.")
         mode.add_argument("--acceleration", action="store_true",
                           help="Use acceleration in place of two-week average admissions growth.")
         mode.add_argument("--month-indicators", action="store_true",
                           help="Use target-month indicators in place of sine and cosine.")
         mode.add_argument("--holiday-indicators", action="store_true",
-                          help="Flag target weeks containing Thanksgiving, Christmas, or New Year's Day.")
+                          help="Flag Christmas and New Year target weeks, plus Thanksgiving for ridge.")
         mode.add_argument("--negative-binomial", action="store_true",
                           help="Fit an NB2 count likelihood and export its predictive quantiles.")
         mode.add_argument("--correct-reporting-delay", action="store_true",
@@ -436,7 +590,18 @@ def main():
     args = parser.parse_args()
     if args.negative_binomial and args.interval_calibration != "empirical":
         parser.error("Negative binomial forecasts use the fitted count distribution for intervals.")
+    if args.without_ed and (args.ed_level or args.ed_interaction != "none"):
+        parser.error("ED features require ED inputs.")
+    if args.volatility_dispersion and not args.negative_binomial:
+        parser.error("Volatility-dependent dispersion requires --negative-binomial.")
     options = ModelOptions(
+        volatility_dispersion=args.volatility_dispersion,
+        surge_flags=args.surge_flags,
+        two_weeks_before_christmas=args.two_weeks_before_christmas,
+        admissions_norm=args.admissions_norm,
+        clinical_lab_releases=args.clinical_lab_releases,
+        pre_christmas_week=args.pre_christmas_week,
+        ed_level=args.ed_level, ed_interaction=args.ed_interaction,
         negative_binomial=args.negative_binomial,
         peer_trend=args.peer_trend, use_ed=not args.without_ed, acceleration=args.acceleration,
         month_indicators=args.month_indicators, holiday_indicators=args.holiday_indicators,

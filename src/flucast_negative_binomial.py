@@ -6,7 +6,7 @@ from scipy.sparse import csr_matrix
 from scipy.special import digamma, expit, gammaln
 
 
-def fit_counts(design, counts, offsets, horizons, penalty):
+def fit_counts(design, counts, offsets, horizons, penalty, volatility=None):
     design = csr_matrix(design)
     counts = np.asarray(counts)
     offsets = np.asarray(offsets)
@@ -17,7 +17,11 @@ def fit_counts(design, counts, offsets, horizons, penalty):
 
     def objective(parameters):
         beta = parameters[:n_coef]
-        log_size = parameters[n_coef:][horizons]
+        log_size = parameters[n_coef:n_coef + n_leads][horizons]
+        if volatility is not None:
+            slopes = parameters[n_coef + n_leads:]
+            raw_log_size = log_size + slopes[horizons] * volatility
+            log_size = np.clip(raw_log_size, -7, 9)
         size = np.exp(log_size)
         log_mean = offsets + design @ beta
         log_odds = log_mean - log_size
@@ -29,13 +33,28 @@ def fit_counts(design, counts, offsets, horizons, penalty):
         mean_score = counts * expit(-log_odds) - size * expit(log_odds)
         beta_gradient = penalty * beta - design.T @ mean_score
         size_score = size * (digamma(counts + size) - digamma(size) + log_p) - mean_score
+        if volatility is not None:
+            size_score *= (raw_log_size >= -7) & (raw_log_size <= 9)
         shape_gradient = -np.bincount(horizons, weights=size_score, minlength=n_leads)
-        return loss, np.concatenate((beta_gradient, shape_gradient))
+        gradients = [beta_gradient, shape_gradient]
+        if volatility is not None:
+            slope_penalty = 40
+            loss += 0.5 * slope_penalty * np.dot(slopes, slopes)
+            slope_score = np.bincount(horizons, weights=size_score * volatility, minlength=n_leads)
+            gradients.append(slope_penalty * slopes - slope_score)
+        return loss, np.concatenate(gradients)
 
-    initial = np.zeros(n_coef + n_leads)
+    bounds = [(None, None)] * n_coef + [(-7, 9)] * n_leads
+    if volatility is not None:
+        bounds += [(None, None)] * n_leads
+    initial = np.zeros(len(bounds))
     result = minimize(objective, initial, jac=True, method="L-BFGS-B",
-                      bounds=[(None, None)] * n_coef + [(-7, 9)] * n_leads,
+                      bounds=bounds,
                       options={"maxiter": 500, "ftol": 1e-9})
     if not result.success:
         raise ValueError(f"Negative binomial fit failed: {result.message}")
-    return result.x[:n_coef], np.exp(result.x[n_coef:])
+    coefficients = result.x[:n_coef]
+    sizes = np.exp(result.x[n_coef:n_coef + n_leads])
+    if volatility is not None:
+        return coefficients, sizes, result.x[n_coef + n_leads:]
+    return coefficients, sizes
