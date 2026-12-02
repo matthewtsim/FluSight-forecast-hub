@@ -1,6 +1,6 @@
 # MTsim-FluCast
 
-The standalone pooled negative binomial model is the current research candidate. It uses admissions, emergency department (ED) influenza activity, calendar effects, and historical surge flags. The independent Prophet forecast and pooled ridge forecast are earlier comparators.
+The standalone pooled negative binomial model is the current research candidate. It uses admissions, emergency department (ED) influenza activity, calendar effects, historical surge flags, and a correction based on three shrinking nowcast errors. The independent Prophet forecast and pooled ridge forecast are earlier comparators.
 
 ## Independent Prophet forecasts
 
@@ -80,14 +80,16 @@ The `growth-cv` and `growth-sd` modes use the same historical ranking for the la
 
 In the 2025–26 rolling replay, adding both ranks to the negative binomial model with holiday indicators moved mean WIS from 96.86 to 104.17 overall and from 180.90 to 176.19 for December targets. With the pre-Christmas indicator also included, the corresponding December scores were 149.48 and 150.40. The historical ranks remain optional.
 
-### Current pooled count research configuration
+### Current standalone model
 
 ```sh
 python src/forecast_flucast_pooled.py backtest --negative-binomial --holiday-indicators \
   --pre-christmas-week --two-weeks-before-christmas --surge-flags --volatility-dispersion \
+  --shrinking-streak-correction \
   > /tmp/flucast-standalone-backtest.csv
 python src/forecast_flucast_pooled.py forecast 2026-11-16 --negative-binomial --holiday-indicators \
   --pre-christmas-week --two-weeks-before-christmas --surge-flags --volatility-dispersion \
+  --shrinking-streak-correction \
   > /tmp/flucast-standalone-draft.csv
 ```
 
@@ -96,6 +98,14 @@ The surge flags compare positive four-week admissions growth with pooled jurisdi
 Volatility is the population standard deviation of four consecutive weekly changes in log(1 + admissions). An incomplete five-week window uses zero. The model standardizes volatility from training data and fits a regularized slope for each horizon. With NB2 variance equal to `mean + mean² / size`, the fitted log size is a horizon intercept plus its volatility slope times standardized volatility. The model fits the mean and dispersion jointly, so refitting can change point forecasts too.
 
 Across the 4,293 matched 2025–26 forecasts, volatility-dependent dispersion reduced WIS from 86.22 to 83.72 and median forecast MAE from 133.06 to 130.18. December 2025 WIS was 141.75 without the change and 141.84 with it. In the December 2024 check it rose from 114.47 to 118.41.
+
+#### Shrinking-streak correction
+
+For each location, compare the three latest available admissions counts ending at the model cutoff with the corresponding archived base-model horizon-0 medians. Each error is `log(1 + observed) - log(1 + base median)`. The correction applies when all three errors have the same sign and strictly decrease in absolute size from oldest to newest. Missing weeks prevent the rule from firing.
+
+For each horizon, fit a ridge regression without an intercept from the signed sum of the three errors to the later base-model log error. The penalty is 40. The fit uses outcomes at least four weeks old as of the forecast origin. Historical forecasts are reconstructed from January 2024 using archived inputs. For a triggered forecast, multiply each base quantile plus one by `exp(horizon weight × sum of errors)`, subtract one, then round and apply the population bound.
+
+The rule triggered on 321 of 4,293 forecast cases and reduced overall WIS from 83.72 to 83.24. WIS changed from 141.84 to 138.93 in December and from 198.86 to 198.89 in January. Excluding the U.S. total, WIS changed from 51.04 to 51.07. These estimates come from the replay used to choose the rule.
 
 ### Clinical laboratory positivity replay
 
@@ -111,11 +121,12 @@ The rolling replay covers 27 reference dates from November 29, 2025 through May 
 
 | Model | Mean WIS | MAE | 80% interval coverage |
 |---|---:|---:|---:|
+| Standalone pooled negative binomial with shrinking-streak correction | 83.24 | 129.41 | 74.9% |
 | Standalone pooled negative binomial with surge flags and volatility-dependent dispersion | 83.72 | 130.18 | 75.0% |
 | Earlier pooled negative binomial with ED and holiday indicators | 96.92 | 150.42 | 75.2% |
 | Pooled ridge with ED, holidays, and modest interval adjustment | 100.97 | 152.13 | 79.9% |
 | Published FluSight ensemble | 101.62 | 154.00 | 78.9% |
 
-The standalone model covered 66.2% of December outcomes with its 80% interval. Model choices were explored repeatedly on this season. The ensemble comparison matches dates, locations, and horizons. The published ensemble may have used later inputs than the Monday replay.
+The standalone model before residual correction covered 66.2% of December outcomes with its 80% interval. Model choices were explored repeatedly on this season. The ensemble comparison matches dates, locations, and horizons. The published ensemble may have used later inputs than the Monday replay.
 
 A research experiment used the previous FluSight ensemble’s forecast growth as an input and scored 80.16 WIS. It depended on other submissions through the published ensemble. The standalone candidate contributes an independent forecast.

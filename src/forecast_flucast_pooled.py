@@ -25,6 +25,7 @@ from forecast_flucast import (
 MATURITY_LAG = 4 * WEEK
 RIDGE_PENALTY = 40
 MIN_TRAINING_ROWS = 100
+RESIDUAL_REPLAY_START = date(2024, 1, 6)
 REPLAY_CALIBRATION_DATE = date(2025, 9, 30)
 
 
@@ -40,6 +41,7 @@ class ModelOptions:
     two_weeks_before_christmas: bool = False
     surge_flags: bool = False
     volatility_dispersion: bool = False
+    shrinking_streak_correction: bool = False
     clinical_lab_releases: Path = None
     admissions_norm: str = "none"
     ed_level: bool = False
@@ -282,6 +284,10 @@ def archived_inputs(populations, latest_origin, options):
     return archives
 
 
+class InsufficientTrainingData(ValueError):
+    pass
+
+
 class PooledModel:
     def __init__(self, locations, examples, outcomes, origin, options):
         self.locations = {loc: index for index, loc in enumerate(locations)}
@@ -302,7 +308,7 @@ class PooledModel:
                         response.append(observed[target])
                         offsets.append(level)
         if len(training) < MIN_TRAINING_ROWS:
-            raise ValueError(f"Insufficient pooled training data on {origin}.")
+            raise InsufficientTrainingData(f"Insufficient pooled training data on {origin}.")
         features = np.array([row[2] for row in training])
         self.center = features.mean(axis=0)
         self.scale = features.std(axis=0)
@@ -489,6 +495,55 @@ def predict_quantiles(model, inputs, origin, quantiles, populations, calibration
     }
 
 
+class ShrinkingStreakCorrection:
+    """Learn a horizon-specific adjustment from earlier base-model forecast errors."""
+
+    def __init__(self, quantiles, populations):
+        self.median_index = quantiles.index(0.5)
+        self.populations = populations
+        self.nowcasts = {}
+        self.examples = []
+
+    def advance(self, forecasts, origin, series):
+        signals = {}
+        for location in {loc for loc, _ in forecasts}:
+            counts = series.get(location, {})
+            weeks = [origin - lag * WEEK for lag in range(3)]
+            if not all(week in counts and (location, week) in self.nowcasts for week in weeks):
+                continue
+            recent, middle, old = [
+                log1p(counts[week]) - log1p(self.nowcasts[location, week]) for week in weeks
+            ]
+            if recent * middle > 0 and middle * old > 0 and abs(recent) < abs(middle) < abs(old):
+                signals[location] = recent + middle + old
+
+        products = defaultdict(list)
+        for target, location, lead, signal, base_count in self.examples:
+            counts = series.get(location, {})
+            if target <= origin - MATURITY_LAG and target in counts:
+                residual = log1p(counts[target]) - log1p(base_count)
+                products[lead].append((signal * residual, signal * signal))
+        weights = {lead: sum(xy for xy, _ in rows) / (RIDGE_PENALTY + sum(xx for _, xx in rows))
+                   for lead, rows in products.items()}
+
+        corrected = dict(forecasts)
+        for (location, lead), values in forecasts.items():
+            target = origin + lead * WEEK
+            base_count = values[self.median_index]
+            if lead == LEADS[0]:
+                self.nowcasts[location, target] = base_count
+            if location in signals:
+                signal = signals[location]
+                self.examples.append((target, location, lead, signal, base_count))
+                adjustment = weights.get(lead, 0.0) * signal
+                limit = int(self.populations[location] * MAX_POPULATION_FRACTION)
+                corrected[location, lead] = [
+                    min(limit, max(0, round((count + 1) * np.exp(adjustment) - 1)))
+                    for count in values
+                ]
+        return corrected
+
+
 def forecast(issue, requested_locations, options):
     reference = issue + timedelta(days=(5 - issue.weekday()) % 7)
     origin = reference - LEADS[0] * WEEK
@@ -508,6 +563,18 @@ def forecast(issue, requested_locations, options):
         raise ValueError(f"Incomplete admissions data for {origin}: {', '.join(missing)}.")
     model = PooledModel(populations, archives, series, origin, options)
     forecasts = predict_quantiles(model, inputs, origin, quantiles, populations, calibration)
+    if options.shrinking_streak_correction:
+        correction = ShrinkingStreakCorrection(quantiles, populations)
+        for past_origin, vintage, past_inputs in archives:
+            if past_origin < RESIDUAL_REPLAY_START or not past_inputs:
+                continue
+            try:
+                past_model = PooledModel(populations, archives, vintage, past_origin, options)
+            except InsufficientTrainingData:
+                continue
+            correction.advance(past_model.count_quantiles(past_inputs, past_origin, quantiles, populations),
+                               past_origin, vintage)
+        forecasts = correction.advance(forecasts, origin, series)
     rows = []
     for location in dict.fromkeys(locations):
         for horizon, lead in enumerate(LEADS):
@@ -528,12 +595,24 @@ def backtest(options):
     calibration = fit_interval_calibration(archives, populations, options)
     truth = read_series((ROOT / ADMISSIONS_PATH).read_text().splitlines())
     lower, center, upper = (quantiles.index(probability) for probability in (0.1, 0.5, 0.9))
+    correction = (ShrinkingStreakCorrection(quantiles, populations)
+                  if options.shrinking_streak_correction else None)
     for origin, series, inputs in archives:
         reference = origin + LEADS[0] * WEEK
-        if not first_reference <= reference <= last_reference:
+        score_round = first_reference <= reference <= last_reference
+        if not score_round and (correction is None or origin < RESIDUAL_REPLAY_START or not inputs):
             continue
-        model = PooledModel(populations, archives, series, origin, options)
+        try:
+            model = PooledModel(populations, archives, series, origin, options)
+        except InsufficientTrainingData:
+            if score_round:
+                raise
+            continue
         forecasts = predict_quantiles(model, inputs, origin, quantiles, populations, calibration)
+        if correction is not None:
+            forecasts = correction.advance(forecasts, origin, series)
+        if not score_round:
+            continue
         for (location, lead), values in forecasts.items():
             target = origin + lead * WEEK
             if target not in truth[location]:
@@ -563,6 +642,8 @@ def main():
                           help="Flag the target week two weeks before Christmas week.")
         mode.add_argument("--surge-flags", action="store_true",
                           help="Split unusually high four-week growth by the latest weekly direction.")
+        mode.add_argument("--shrinking-streak-correction", action="store_true",
+                          help="Adjust count quantiles after three shrinking, same-sign nowcast errors.")
         mode.add_argument("--volatility-dispersion", action="store_true",
                           help="Fit count dispersion by horizon and recent admissions growth volatility.")
         mode.add_argument("--pre-christmas-week", action="store_true",
@@ -594,7 +675,10 @@ def main():
         parser.error("ED features require ED inputs.")
     if args.volatility_dispersion and not args.negative_binomial:
         parser.error("Volatility-dependent dispersion requires --negative-binomial.")
+    if args.shrinking_streak_correction and not args.negative_binomial:
+        parser.error("The shrinking-streak correction requires --negative-binomial.")
     options = ModelOptions(
+        shrinking_streak_correction=args.shrinking_streak_correction,
         volatility_dispersion=args.volatility_dispersion,
         surge_flags=args.surge_flags,
         two_weeks_before_christmas=args.two_weeks_before_christmas,
