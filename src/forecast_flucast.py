@@ -13,7 +13,6 @@ import sys
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-from prophet import Prophet
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,6 +83,8 @@ def ed_growth(ed, origin, cutoff):
 
 
 def forecast_points(counts, origin, targets, growth):
+    from prophet import Prophet
+
     training = pd.DataFrame(
         [(week, log1p(count)) for week, count in sorted(counts.items())
          if TRAINING_START <= week <= origin],

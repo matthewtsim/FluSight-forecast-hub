@@ -1,6 +1,32 @@
 # MTsim-FluCast
 
-The standalone pooled negative binomial model is the current research candidate. It uses admissions, emergency department (ED) influenza activity, calendar effects, historical surge flags, and a correction based on three shrinking nowcast errors. The independent Prophet forecast and pooled ridge forecast are earlier comparators.
+## Submission model v0.3
+
+Use Python 3.9+ with NumPy, pandas and SciPy. Prophet is only needed for the independent comparator. The issue date is Eastern time. The model reads Git history as well as files on disk. A research branch with stale CDC data can silently use older inputs.
+
+To reproduce the December 12 draft from the fork, run these commands from the repository root. The temporary clone keeps the research checkout unchanged. For future rounds, fetch the latest CDC history, use its current commit instead of the pinned one and update the dates.
+
+```sh
+run=$(mktemp -d)
+git clone --local . "$run"
+git -C "$run" fetch https://github.com/cdcepi/FluSight-forecast-hub.git main
+git -C "$run" checkout --detach 058fdc9b85cf9adfaf50d34054abfef7d709da6c
+mkdir -p "$run/src"
+cp src/*.py "$run/src/"
+python3 "$run/src/submit_flucast.py" 2026-12-08 > "$run/2026-12-12-MTsim-FluCast.csv"
+```
+
+Run `python3 -m unittest discover -s src -p 'test_submit_flucast.py'` for local regression checks. Before submitting, compare the generated file with the intended draft and run the [hub validation](../model-output/README.md#local-forecast-validation) on a branch based on current CDC main. Include only the forecast and applicable metadata changes in the CDC pull request.
+
+### December calibration
+
+December target weeks use the reporting-delay fit described below, including its own archived streak history. After streak correction, multiply each upper quantile’s distance from the median on the log(1 + count) scale by 1.35, transform back, round and cap. Other target months use the original fit, including in mixed rounds. The multiplier minimized December 2025 WIS on the tested grid and improved December 2024 WIS over 1.20. Both seasons informed selection. The earlier replay used revised ED data.
+
+Across 477 December 2024 cases, WIS fell from 120.87 at 1.20 to 116.29 at 1.35. Across 583 December 2025 cases it fell from 132.63 to 131.73. Lower is better. The [calibration scores](../reports/calibration/sweep.csv) include national, jurisdiction, horizon and week breakdowns. C80 and C95 are percent coverage. The grid covered 1.00 through 2.00 in steps of 0.05. December 2024 favored the upper boundary, which performed poorly in 2025. The selected value is a compromise. It leaves medians and lower quantiles unchanged relative to the same reporting-delay fit.
+
+## Research models
+
+The underlying model is a standalone pooled negative binomial regression. It uses admissions, emergency department (ED) influenza activity, calendar effects, historical surge flags, and a correction based on three shrinking nowcast errors. The independent Prophet forecast and pooled ridge forecast are earlier comparators.
 
 ## Independent Prophet forecasts
 
