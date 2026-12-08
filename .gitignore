@@ -7,3 +7,5 @@ attic
 *.DS_Store
 
 *.Rproj
+
+__pycache__/

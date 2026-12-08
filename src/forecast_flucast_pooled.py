@@ -544,8 +544,12 @@ class ShrinkingStreakCorrection:
         return corrected
 
 
+def reference_date(issue):
+    return issue + timedelta(days=(5 - issue.weekday()) % 7)
+
+
 def forecast(issue, requested_locations, options):
-    reference = issue + timedelta(days=(5 - issue.weekday()) % 7)
+    reference = reference_date(issue)
     origin = reference - LEADS[0] * WEEK
     if issue < REPLAY_CALIBRATION_DATE:
         raise ValueError(f"Forecasts require an issue date on or after {REPLAY_CALIBRATION_DATE}.")
